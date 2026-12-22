@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">Impro</string>
+    <string name="launch_url" translatable="false">https://impro.example.com/</string>
+    <string name="host_name" translatable="false">impro.example.com</string>
+    <string name="asset_statements" translatable="false">[{\"relation\": [\"delegate_permission/common.handle_all_urls\"], \"target\": {\"namespace\": \"web\", \"site\": \"https://impro.example.com\"}}]</string>
+    <string name="share_target" translatable="false">{\"action\": \"https://impro.example.com/share-target\", \"method\": \"POST\", \"enctype\": \"multipart/form-data\", \"params\": {\"title\": \"title\", \"text\": \"text\", \"files\": [{\"name\": \"media\", \"accept\": [\"image/*\"]}]}}</string>
+    <string name="shortcut_new_post">New Post</string>
+    <string name="shortcut_search">Search</string>
+    <string name="shortcut_chat">Chat</string>
+    <string name="shortcut_notifications">Notifications</string>
+</resources>

@@ -1,0 +1,15 @@
+# Signing secrets (never commit)
+signing/*.jks
+signing/*.keystore
+signing/keystore.properties
+signing/oauth-keys.env
+
+# Android build outputs
+android/local.properties
+android/.gradle/
+android/app/build/
+*.apk
+*.aab
+
+# Misc
+.DS_Store

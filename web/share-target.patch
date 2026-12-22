@@ -1,0 +1,316 @@
+diff --git a/deploy/cloudflare/public/_headers b/deploy/cloudflare/public/_headers
+index 7d5b6877..0a9b1f3c 100644
+--- a/deploy/cloudflare/public/_headers
++++ b/deploy/cloudflare/public/_headers
+@@ -24,3 +24,7 @@
+ 
+ /plugin-sdk/*
+   Cache-Control: public, max-age=31536000, immutable
++
++/.well-known/assetlinks.json
++  Content-Type: application/json
++  Cache-Control: no-cache
+diff --git a/deploy/cloudflare/public/_routes.json b/deploy/cloudflare/public/_routes.json
+index 96b50522..bce575ee 100644
+--- a/deploy/cloudflare/public/_routes.json
++++ b/deploy/cloudflare/public/_routes.json
+@@ -1,5 +1,5 @@
+ {
+   "version": 1,
+-  "include": ["/js/*", "/css/*", "/img/*", "/oauth/*", "/plugin-sdk/*"],
++  "include": ["/js/*", "/css/*", "/img/*", "/oauth/*", "/plugin-sdk/*", "/share-target"],
+   "exclude": []
+ }
+diff --git a/src/js/components/post-composer.js b/src/js/components/post-composer.js
+index 64747a42..9dce2bba 100644
+--- a/src/js/components/post-composer.js
++++ b/src/js/components/post-composer.js
+@@ -1453,6 +1453,12 @@ class PostComposer extends Component {
+     this._dragAndDropObserver = null;
+   }
+ 
++  async addInitialMediaFiles(files) {
++    const firstPost = this._getPosts()?.[0];
++    if (!firstPost || !files || files.length === 0) return;
++    await this.addMediaFiles(firstPost.id, files);
++  }
++
+   async addMediaFiles(postId, files) {
+     if (files.length === 0) return;
+ 
+diff --git a/src/js/postComposerService.js b/src/js/postComposerService.js
+index b2704c23..1d318b22 100644
+--- a/src/js/postComposerService.js
++++ b/src/js/postComposerService.js
+@@ -17,6 +17,7 @@ export class PostComposerService {
+     replyTo = null,
+     quotedPost = null,
+     initialText = null,
++    initialFiles = null,
+   }) {
+     if (!currentUser) {
+       console.warn("composePost: No current user");
+@@ -114,6 +115,11 @@ export class PostComposerService {
+           cursor: initialText.length,
+         });
+       }
++      if (initialFiles?.length > 0) {
++        composer.addInitialMediaFiles(initialFiles).catch((error) => {
++          console.error("Failed to attach initial media files", error);
++        });
++      }
+       if (!replyTo) {
+         // Set default interaction settings from preferences
+         this.dataLayer.preferencesProvider
+diff --git a/src/js/views/home.view.js b/src/js/views/home.view.js
+index 575f95fa..88ce8faf 100644
+--- a/src/js/views/home.view.js
++++ b/src/js/views/home.view.js
+@@ -23,6 +23,7 @@ import {
+   onPageHide,
+ } from "/js/router.js";
+ import { showToast } from "/js/toasts.js";
++import { consumePendingShare } from "/js/shareTargetStore.js";
+ import { Signal, ReactiveStore, SignalSet } from "/js/signals.js";
+ import {
+   getFeedGeneratorProxyUrl,
+@@ -433,13 +434,25 @@ export default async function homeView({
+   // If /intent/compose, open the post composer and redirect to root. One-time,
+   // so revisiting the cached page doesn't reopen it.
+   if (window.location.pathname === "/intent/compose" && isAuthenticated) {
+-    dataLayer.declarative.ensureCurrentUser().then((currentUser) => {
+-      const initialText = new URLSearchParams(window.location.search).get(
++    Promise.all([
++      dataLayer.declarative.ensureCurrentUser(),
++      (() => {
++        const params = new URLSearchParams(window.location.search);
++        const shareId = params.get("share");
++        return shareId ? consumePendingShare(shareId) : Promise.resolve(null);
++      })(),
++    ]).then(([currentUser, pendingShare]) => {
++      const textParam = new URLSearchParams(window.location.search).get(
+         "text",
+       );
++      const initialText = pendingShare?.text || textParam || null;
++      const initialFiles = pendingShare?.files?.length
++        ? pendingShare.files
++        : null;
+       postComposerService.composePost({
+         currentUser,
+         initialText,
++        initialFiles,
+       });
+       window.history.replaceState(null, "", "/");
+     });
+diff --git a/src/manifest.11ty.js b/src/manifest.11ty.js
+index 9f40266b..06be9f25 100644
+--- a/src/manifest.11ty.js
++++ b/src/manifest.11ty.js
+@@ -21,6 +21,22 @@ export default {
+       background_color: "#1a1a1a",
+       theme_color: "#418af7",
+       orientation: "portrait-primary",
++      share_target: {
++        action: "/share-target",
++        method: "POST",
++        enctype: "multipart/form-data",
++        params: {
++          title: "title",
++          text: "text",
++          url: "url",
++          files: [
++            {
++              name: "media",
++              accept: ["image/*"],
++            },
++          ],
++        },
++      },
+       icons: [
+         {
+           src: APP_ICON_512_URL,
+diff --git a/src/sw.11ty.js b/src/sw.11ty.js
+index d3fb6dc8..92655f37 100644
+--- a/src/sw.11ty.js
++++ b/src/sw.11ty.js
+@@ -91,6 +91,129 @@ export default {
+         })(),
+       );
+     });
++
++    const SHARE_DB_NAME = "impro-share-target";
++    const SHARE_STORE_NAME = "pending";
++
++    function combineSharedText({ title, text, url }) {
++      const cleanTitle = typeof title === "string" ? title.trim() : "";
++      const cleanText = typeof text === "string" ? text.trim() : "";
++      const cleanUrl = typeof url === "string" ? url.trim() : "";
++      const parts = [];
++      if (cleanTitle && !cleanText.includes(cleanTitle)) {
++        parts.push(cleanTitle);
++      }
++      if (cleanText) {
++        parts.push(cleanText);
++      }
++      if (cleanUrl && !parts.some((p) => p.includes(cleanUrl))) {
++        parts.push(cleanUrl);
++      }
++      return parts.join("\\n");
++    }
++
++    function openShareDb() {
++      return new Promise((resolve, reject) => {
++        const req = self.indexedDB.open(SHARE_DB_NAME, 1);
++        req.onupgradeneeded = () => {
++          const db = req.result;
++          if (!db.objectStoreNames.contains(SHARE_STORE_NAME)) {
++            db.createObjectStore(SHARE_STORE_NAME, { keyPath: "id" });
++          }
++        };
++        req.onsuccess = () => resolve(req.result);
++        req.onerror = () => reject(req.error);
++      });
++    }
++
++    async function storePendingShare(id, payload) {
++      const db = await openShareDb();
++      try {
++        await new Promise((resolve, reject) => {
++          const tx = db.transaction(SHARE_STORE_NAME, "readwrite");
++          tx.objectStore(SHARE_STORE_NAME).put({
++            id,
++            ...payload,
++            createdAt: Date.now(),
++          });
++          tx.oncomplete = () => resolve();
++          tx.onerror = () => reject(tx.error);
++        });
++      } finally {
++        db.close();
++      }
++    }
++
++    async function handleShareTarget(request) {
++      try {
++        const formData = await request.formData();
++        const combinedText = combineSharedText({
++          title: formData.get("title"),
++          text: formData.get("text"),
++          url: formData.get("url"),
++        });
++        const files = formData
++          .getAll("media")
++          .filter(
++            (entry) =>
++              entry && typeof entry.arrayBuffer === "function" && entry.size > 0,
++          )
++          .map((file, index) => ({
++            name: file.name || "shared-image-" + (index + 1) + ".jpg",
++            type: file.type || "image/jpeg",
++            blob: file,
++          }));
++
++        if (files.length > 0 && typeof self.indexedDB !== "undefined") {
++          const shareId = crypto.randomUUID();
++          await storePendingShare(shareId, { text: combinedText, files });
++          return Response.redirect(
++            new URL(
++              "/intent/compose?share=" + encodeURIComponent(shareId),
++              self.location.origin,
++            ).href,
++            303,
++          );
++        }
++
++        const targetUrl = combinedText
++          ? "/intent/compose?text=" + encodeURIComponent(combinedText)
++          : "/intent/compose";
++        return Response.redirect(
++          new URL(targetUrl, self.location.origin).href,
++          303,
++        );
++      } catch (error) {
++        console.error("[sw] failed to handle share target", error);
++        return Response.redirect(
++          new URL("/intent/compose", self.location.origin).href,
++          303,
++        );
++      }
++    }
++
++    self.addEventListener("install", () => {
++      if (typeof self.skipWaiting === "function") {
++        self.skipWaiting();
++      }
++    });
++
++    self.addEventListener("activate", (event) => {
++      if (typeof self.clients?.claim === "function") {
++        event.waitUntil(self.clients.claim());
++      }
++    });
++
++    self.addEventListener("fetch", (event) => {
++      const url = new URL(event.request.url);
++      if (
++        event.request.method === "POST" &&
++        url.origin === self.location.origin &&
++        url.pathname === "/share-target"
++      ) {
++        event.respondWith(handleShareTarget(event.request));
++      }
++    });
+     `;
+   },
+ };
+diff --git a/tests/unit/specs/sw.test.js b/tests/unit/specs/sw.test.js
+index 8c12f342..a5aa7067 100644
+--- a/tests/unit/specs/sw.test.js
++++ b/tests/unit/specs/sw.test.js
+@@ -192,3 +192,33 @@ describe("service worker push", () => {
+     assert.equal(options.icon, APP_ICON_192_URL);
+   });
+ });
++
++describe("service worker share-target", () => {
++  it("intercepts POST /share-target for text/link shares and redirects 303 to /intent/compose", async () => {
++    const { listeners } = loadServiceWorker({ clients: [] });
++    const form = new FormData();
++    form.set("title", "Cool post");
++    form.set("text", "Check this out");
++    form.set("url", "https://example.com/article");
++    const request = new Request(`${ORIGIN}/share-target`, {
++      method: "POST",
++      body: form,
++    });
++    let responsePromise = null;
++    listeners.get("fetch")({
++      request,
++      respondWith(p) {
++        responsePromise = p;
++      },
++    });
++    const response = await responsePromise;
++    assert.equal(response.status, 303);
++    assert.equal(
++      response.headers.get("location"),
++      `${ORIGIN}/intent/compose?text=` +
++        encodeURIComponent(
++          "Cool post\nCheck this out\nhttps://example.com/article",
++        ),
++    );
++  });
++});
+diff --git a/src/js/app.js b/src/js/app.js
+--- a/src/js/app.js
++++ b/src/js/app.js
+@@ -79,6 +79,9 @@ import { Constellation } from "/js/constellation.js";
+ import { MainLayout } from "/js/mainLayout.js";
+ 
+ export async function main() {
++  if ("serviceWorker" in navigator) {
++    navigator.serviceWorker.register("/sw.js").catch(() => {});
++  }
+   handleAppViewResetQueryParam();
+ 
+   const identityResolver = new IdentityResolver();

@@ -1,0 +1,23 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# Copy to deploy-web.sh, fill in your values, and run from the parent directory
+# containing your Impro checkout (`./web`) and `signing/oauth-keys.env`.
+ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+
+set -a
+# shellcheck source=/dev/null
+. "$ROOT_DIR/signing/oauth-keys.env"
+set +a
+
+cd "$ROOT_DIR/web"
+HOST_NAME="impro.example.com" \
+TWA_PACKAGE_NAME="social.impro.twa" \
+TWA_SHA256_FINGERPRINTS="AA:BB:CC:..." \
+OAUTH_PUBLIC_JWK="$OAUTH_PUBLIC_JWK" \
+  npm run build
+
+npx --no-install wrangler pages deploy build \
+  --project-name your-pages-project \
+  --branch main \
+  --commit-dirty=true
